@@ -45,7 +45,14 @@ there.
     `boot_a`, `system_a`) is untouched, so `--select-a --flash-boot` (or `--select-a` on 2023 units) still
     returns the unit to Fire OS.
   - `--flash-boot` is valid with a full install, `--backup-only` (which returns `misc` to slot A at the
-    end), and `--select-a`; `--restore` and `--update-kernel` keep the RAM-boot path.
+    end), and `--select-a`; `--restore` and `--update-kernel` keep the RAM-boot path. A fresh staged backup
+    is marked `STAGED` before publishing `SHA256SUMS`, so it is never offered as a stock restore set.
+  - After staging, a full install selects slot A before replacing the slot B images and selects slot B
+    again last. This reduces the risk of a power interruption during the replacement, but interruption
+    during a `misc` write still needs hardware recovery testing. Do not disconnect power or USB during writes.
+  - If the read-only Wi-Fi/SSH setup or backup fails after staging, use `--select-a --flash-boot` to return
+    to Fire OS. Recovery asks for `SELECT_A` unless `--force` is provided and only reuses `misc.img` when
+    its backup passes verification; otherwise it uses the built slot-A image.
 - **Without `--flash-boot`, the newer boot chain is not written to:** on the newer boot chain,
   BL2 does run TECHO5's RAM access loader (shown there by changing the loader's version string), but the
   loader's boot settings do not take, and starting a kernel from it resets the Pop inside U-Boot. The

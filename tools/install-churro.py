@@ -2171,6 +2171,20 @@ def backup_complete(bdir):
     return sums
 
 
+def recovery_misc_a(bdir):
+    """Use verified backup misc bytes for recovery, or the built slot-A record if unavailable."""
+    try:
+        sums = backup_complete(bdir)
+        if sums is not None:
+            raw = pathlib.Path(os.path.join(bdir, 'misc.img')).read_bytes()
+            if sha(raw) == sums['misc.img']:
+                return build_misc_image('a', raw)
+    except (OSError, UnicodeError, techo5lib.Fail):
+        pass
+    note('no usable verified backup misc for slot-A recovery; using the built slot-A image')
+    return build_misc_image('a')
+
+
 def _check_fit_volume_tail(raw, total, label):
     """Amazon OTA/factory FIT images pad with 0x00 to a 4 KiB block boundary, followed by 0xFF UBI tail."""
     check_avb_absent(raw, label)
@@ -2439,15 +2453,31 @@ def misc_drift_outside_record(backed_up_path, current_path, bdir, serial, allow=
 
 
 def back_up_unit_ro(host, identity, known_hosts, serial, backups_root, require_existing_stock=False,
-                    allow_misc_drift=False, current_misc_out=None):
+                    allow_misc_drift=False, current_misc_out=None, staged_meta=None):
     """Mandatory read-only backup of mtd0..mtd6 and 13 Pop UBI volumes into <backups>/<serial>/ (0700).
     Never overwrites partial/existing originals; refuses pre-write drift on protected slot-A/raw partitions."""
     return back_up_unit(_SshSide(host, identity, known_hosts, serial), serial, backups_root,
-                        require_existing_stock, allow_misc_drift, current_misc_out)
+                        require_existing_stock, allow_misc_drift, current_misc_out, staged_meta)
+
+
+def verify_and_mark_staged_backup(bdir, staged_meta):
+    """Check staged on-device writes against fresh backup bytes and mark before SHA256SUMS."""
+    for vol, (vsize, vsha) in staged_meta.items():
+        bfile = os.path.join(bdir, vol + '.img')
+        if not os.path.isfile(bfile) or os.path.getsize(bfile) < vsize:
+            fail('backed-up %s.img is missing or shorter than staged %s (%d bytes); slot B was staged'
+                 % (vol, vol, vsize))
+        with open(bfile, 'rb') as bf:
+            got_sha = sha(bf.read(vsize))
+        if got_sha != vsha:
+            fail('backed-up %s.img (%s) does not match staged %s (%s); slot B was staged'
+                 % (vol, got_sha[:16], vol, vsha[:16]))
+    write_private_exclusive(bdir, 'STAGED',
+                            b'boot_b, uboot_b, and misc are staged --flash-boot images, not stock slot B\n')
 
 
 def back_up_unit(side, serial, backups_root, require_existing_stock=False, allow_misc_drift=False,
-                 current_misc_out=None):
+                 current_misc_out=None, staged_meta=None):
     """The backup itself, the same for the read-only RAM kernel (SSH) and a rooted Fire OS (adb).
     When misc differs from an existing backup, a fresh copy of it is always taken for the comparison,
     and its path is appended to current_misc_out (when given) if misc drifted outside its record."""
@@ -2546,6 +2576,8 @@ def back_up_unit(side, serial, backups_root, require_existing_stock=False, allow
         sums[fname] = side.pull(dev, sz, dest, name)
 
     side.precheck('RO post-backup ECC check')
+    if staged_meta is not None:
+        verify_and_mark_staged_backup(bdir, staged_meta)
     sums_lines = ''.join('%s  %s\n' % (sums[k], k) for k in sorted(sums))
     write_private_exclusive(bdir, 'SHA256SUMS', sums_lines)
     note('backup complete and verified (%d images; excludes userdata and system_b)' % len(sums))
@@ -3917,7 +3949,7 @@ def parse_args(argv=None):
     modes.add_argument('--dry-run', action='store_true',
                        help='build and verify all offline artifacts, touch no unit')
     modes.add_argument('--backup-only', action='store_true',
-                       help='RAM-boot --ro-fit and take a verified backup only; write nothing to flash')
+                       help='RAM-boot --ro-fit and take a verified backup only; writes nothing unless --flash-boot stages slot B')
     modes.add_argument('--update-kernel', action='store_true',
                        help='write and RO-verify --boot-fit into boot_b only, keeping slots and /data')
     modes.add_argument('--select-a', action='store_true',
@@ -4112,16 +4144,16 @@ def run(argv=None):
                 ],
                 word='STAGE',
             )
-        elif a.select_a and a.flash_boot:
-            confirm(
-                a.force,
-                [
-                    '--select-a --flash-boot writes slot-A misc via the RAM access loader so the next',
-                    'power-on boots stock Fire OS. Slot A itself is untouched; boot_b and uboot_b remain',
-                    'in slot B.',
-                ],
-                word='SELECT_A',
-            )
+    if select_a_flash:
+        confirm(
+            a.force,
+            [
+                '--select-a --flash-boot writes slot-A misc via the RAM access loader so the next',
+                'power-on boots stock Fire OS. Slot A itself is untouched; boot_b and uboot_b remain',
+                'in slot B.',
+            ],
+            word='SELECT_A',
+        )
 
     ensure_private_dir(a.work)
     img_dir = os.path.join(a.work, 'img')
@@ -4187,11 +4219,7 @@ def run(argv=None):
         if path != 'c':
             fail('--flash-boot is only valid on path (c) (the USB route); nothing was written')
         bdir_opt = os.path.join(a.backups, serial)
-        misc_base = None
-        misc_path = os.path.join(bdir_opt, 'misc.img')
-        if os.path.isfile(misc_path) and not os.path.islink(misc_path):
-            misc_base = pathlib.Path(misc_path).read_bytes()
-        loader.flash('misc', build_misc_image('a', misc_base))
+        loader.flash('misc', recovery_misc_a(bdir_opt))
         loader.reboot()
         step('slot A selected: power-cycle the Pop if needed and it boots stock Fire OS')
         set_outcome('finished')
@@ -4219,35 +4247,18 @@ def run(argv=None):
         note('slot B boots the read-only kernel from flash; waiting for it on USB (%s:%s)' % CONSOLE_POP)
     else:
         loader.boot_ram_fit(a.ro_fit)
-    ro_ip, ro_known = start_ro_bench_ssh(serial, priv_dir, wpa_block, pubkey, ro_host_priv, ro_host_pub)
     current_misc = []
     try:
+        ro_ip, ro_known = start_ro_bench_ssh(serial, priv_dir, wpa_block, pubkey, ro_host_priv, ro_host_pub)
         bdir, backup_sums, live_misc_rec = back_up_unit_ro(
             ro_ip, a.identity, ro_known, serial, a.backups, require_existing_stock=a.restore,
             allow_misc_drift=True, current_misc_out=current_misc,
+            staged_meta=staged_meta if not had_existing_backup else None,
         )
     except techo5lib.Fail as e:
         if a.flash_boot:
             fail('%s (slot B was staged; run --select-a --flash-boot to return misc to slot A)' % e)
         raise
-
-    if a.flash_boot and not had_existing_backup:
-        for vol, (vsize, vsha) in staged_meta.items():
-            bfile = os.path.join(bdir, vol + '.img')
-            if not os.path.isfile(bfile) or os.path.getsize(bfile) < vsize:
-                fail('backed-up %s.img is missing or shorter than staged %s (%d bytes); slot B was staged'
-                     % (vol, vol, vsize))
-            with open(bfile, 'rb') as bf:
-                got_sha = sha(bf.read(vsize))
-            if got_sha != vsha:
-                fail('backed-up %s.img (%s) does not match staged %s (%s); slot B was staged'
-                     % (vol, got_sha[:16], vol, vsha[:16]))
-        staged_path = os.path.join(bdir, 'STAGED')
-        if not os.path.lexists(staged_path):
-            write_private_exclusive(
-                bdir, 'STAGED',
-                b'boot_b, uboot_b, and misc are staged --flash-boot images, not stock slot B\n',
-            )
 
     if a.backup_only:
         if a.flash_boot:
@@ -4355,6 +4366,11 @@ def run(argv=None):
             ('uboot_b', unit_techo5b),
             ('misc', misc_b),
         ]
+        if a.flash_boot:
+            # Staging selected B to boot the read-only kernel. Return to stock A before
+            # overwriting that kernel. A power cut between subsequent writes can then
+            # boot A instead of a partially replaced B. Select B again only at the end.
+            flash_plan.insert(0, ('misc', build_misc_image('a', unit_misc)))
 
     rescue_ip = rescue_known = None
     try:

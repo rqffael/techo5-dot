@@ -926,6 +926,25 @@ class ProductionShellAndConsoleTests(unittest.TestCase):
                 with mock.patch.dict(ic.UBOOT_BUILDS, ub_table):
                     ic.verify_stock_restore_set(FakeFitMod, FakeSigMod, bdir, SERIAL)
 
+                # A staged backup is marked before its completion manifest is published.
+                staged_root = os.path.join(d, 'staged-backups')
+                staged_dir = os.path.join(staged_root, SERIAL)
+                staged = {'boot_b': (len(dev_bytes['/dev/ubi0_' + str(ic.BACKUP_UBI_VOLUMES.index('boot_b'))]),
+                                    ic.sha(dev_bytes['/dev/ubi0_' + str(ic.BACKUP_UBI_VOLUMES.index('boot_b'))]))}
+                write_original = ic.write_private_exclusive
+                def stop_at_manifest(folder, filename, data):
+                    if filename == 'SHA256SUMS':
+                        self.assertTrue(os.path.isfile(os.path.join(folder, 'STAGED')))
+                        raise OSError('simulated interruption before manifest')
+                    return write_original(folder, filename, data)
+                with mock.patch.object(ic, 'write_private_exclusive', side_effect=stop_at_manifest):
+                    with self.assertRaisesRegex(OSError, 'simulated interruption'):
+                        ic.back_up_unit_ro(TEST_IP, 'id', kh, SERIAL, staged_root, staged_meta=staged)
+                self.assertIsNone(ic.backup_complete(staged_dir))
+                self.assertTrue(os.path.isfile(os.path.join(staged_dir, 'STAGED')))
+                with self.assertRaisesRegex(techo5lib.Fail, 'STAGED'):
+                    ic.verify_stock_restore_set(FakeFitMod, FakeSigMod, staged_dir, SERIAL)
+
                 # 4. Protected drift (uboot_a changed on unit) is refused BEFORE writes!
                 orig_uboot_a = dev_bytes['/dev/ubi0_0']
                 dev_bytes['/dev/ubi0_0'] = b'DRIFTED!' + orig_uboot_a[8:]
@@ -1535,9 +1554,12 @@ class EndToEndMockedFlows(unittest.TestCase):
         ro_bytes = pathlib.Path(self.ro_fit).read_bytes()
         boot_bytes = pathlib.Path(self.boot_fit).read_bytes()
         self.assertEqual([v for v, _, _ in flashed],
-                         ['boot_b', 'uboot_b', 'misc', 'boot_b', 'tee2', 'uboot_b', 'misc'])
+                         ['boot_b', 'uboot_b', 'misc', 'misc', 'boot_b', 'tee2', 'uboot_b', 'misc'])
         self.assertEqual(flashed[0][2], ic.sha(ro_bytes))
-        self.assertEqual(flashed[3][2], ic.sha(boot_bytes))
+        self.assertEqual(flashed[2][2], ic.sha(ic.build_misc_image('b')))
+        self.assertEqual(flashed[3][2], ic.sha(ic.build_misc_image('a')))
+        self.assertEqual(flashed[4][2], ic.sha(boot_bytes))
+        self.assertEqual(flashed[-1][2], ic.sha(ic.build_misc_image('b')))
         self.assertEqual(verified, [])
         self.assertEqual(len(self.verified_flash), 1)
         self.assertEqual(self.verified_flash[0][0], TEST_IP)
@@ -1594,6 +1616,7 @@ class EndToEndMockedFlows(unittest.TestCase):
                 ub_src = pathlib.Path(os.path.join(self.d, 'work', 'out', 'techo5b-8349.img')).read_bytes()
                 pathlib.Path(os.path.join(bdir, 'uboot_b.img')).write_bytes(ub_src)
                 pathlib.Path(os.path.join(bdir, 'misc.img')).write_bytes(ic.build_misc_image('b'))
+                ic.verify_and_mark_staged_backup(bdir, kw['staged_meta'])
                 return bdir, {'uboot_a.img': '0'*64}, ic.MISC_RECORD_B.hex()
             with mock.patch.object(ic, 'back_up_unit_ro', side_effect=fresh_backup):
                 ic.main(self._base_args() + [
@@ -1625,6 +1648,78 @@ class EndToEndMockedFlows(unittest.TestCase):
                 ])
             self.assertIn('incomplete', str(ctx2.exception))
             self.assertEqual(flashed, [])
+
+    def test_select_a_flash_requires_prompt_before_any_write(self):
+        for answer, expected in (('no', []), ('SELECT_A', ['misc'])):
+            with self._patched_env() as (flashed, _, _, _):
+                with mock.patch.object(techo5lib, 'interactive', return_value=True), \
+                        mock.patch('builtins.input', return_value=answer) as prompt:
+                    args = self._base_args() + ['--select-a', '--flash-boot']
+                    if answer == 'no':
+                        with self.assertRaises(techo5lib.Fail):
+                            ic.main(args)
+                    else:
+                        ic.main(args)
+                    prompt.assert_called_once()
+                    self.assertIn('SELECT_A', prompt.call_args.args[0])
+                self.assertEqual([v for v, _, _ in flashed], expected)
+
+    def test_select_a_flash_ignores_invalid_backup_misc(self):
+        for manifest_corrupt in (False, True):
+            with self._patched_env() as (flashed, _, _, _):
+                bdir = os.path.join(self.backups, SERIAL)
+                raw = bytearray(ic.build_misc_image('b'))
+                raw[0x21] = 0x5a
+                pathlib.Path(os.path.join(bdir, 'misc.img')).write_bytes(raw)
+                if manifest_corrupt:
+                    pathlib.Path(os.path.join(bdir, 'SHA256SUMS')).write_text('not a valid manifest')
+                ic.main(self._base_args() + ['--select-a', '--flash-boot', '--force'])
+                self.assertEqual(flashed, [('misc', ic.LEB_SIZE, ic.sha(ic.build_misc_image('a')))])
+
+    def test_select_a_flash_preserves_verified_backup_misc(self):
+        with self._patched_env() as (flashed, _, _, _):
+            bdir = os.path.join(self.backups, SERIAL)
+            raw = bytearray(ic.build_misc_image('b'))
+            raw[0x21] = 0x5a
+            pathlib.Path(os.path.join(bdir, 'misc.img')).write_bytes(raw)
+            manifest = os.path.join(bdir, 'SHA256SUMS')
+            sums = ic.parse_sha256sums(manifest)
+            sums['misc.img'] = ic.sha(raw)
+            pathlib.Path(manifest).write_text(''.join(f'{sums[k]}  {k}\n' for k in sorted(sums)))
+            ic.main(self._base_args() + ['--select-a', '--flash-boot', '--force'])
+            self.assertEqual(flashed, [('misc', ic.LEB_SIZE, ic.sha(ic.build_misc_image('a', raw)))])
+
+    def test_flash_boot_ssh_failure_after_staging_gives_recovery_advice(self):
+        with self._patched_env() as (flashed, _, _, _):
+            with mock.patch.object(ic, 'start_ro_bench_ssh', side_effect=techo5lib.Fail('Wi-Fi failed')):
+                with self.assertRaisesRegex(techo5lib.Fail, '--select-a --flash-boot'):
+                    ic.main(self._base_args() + [
+                        '--ro-fit', self.ro_fit, '--wifi', 'TestNet',
+                        '--wifi-passphrase-file', self.pw_file, '--ssh-key', self.ssh_pub,
+                        '--backup-only', '--flash-boot', '--force',
+                    ])
+            self.assertEqual([v for v, _, _ in flashed], ['boot_b', 'uboot_b', 'misc'])
+            ic.back_up_unit_ro.assert_not_called()
+
+    def test_flash_boot_failure_during_final_replacement_keeps_slot_a_selected(self):
+        args = self._base_args() + [
+            '--ro-fit', self.ro_fit, '--boot-fit', self.boot_fit, '--rootfs', self.rootfs,
+            '--wifi', 'TestNet', '--wifi-passphrase-file', self.pw_file,
+            '--ssh-key', self.ssh_pub, '--name', 'Office Pop', '--force', '--flash-boot',
+        ]
+        for cut in (4, 5, 6, 7):
+            with self._patched_env() as (flashed, _, _, _):
+                original_flash = ic.RamLoader.flash
+                def cut_at(loader, vol, src):
+                    if len(flashed) == cut:
+                        raise techo5lib.Fail('simulated interrupted write')
+                    return original_flash(loader, vol, src)
+                with mock.patch.object(ic.RamLoader, 'flash', cut_at):
+                    with self.assertRaisesRegex(techo5lib.Fail, 'simulated interrupted write'):
+                        ic.main(args)
+                self.assertEqual([f[2] for f in flashed if f[0] == 'misc'][-1],
+                                 ic.sha(ic.build_misc_image('a')))
+                self.assertEqual(self.rebooted, ['reboot'])
 
     def test_allow_no_bis_only_applies_to_techo5_marker_version(self):
         replies = {
